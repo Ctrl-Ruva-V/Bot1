@@ -1,0 +1,578 @@
+import logging
+import os
+from datetime import datetime
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.ext import (
+    Application, CommandHandler, CallbackQueryHandler,
+    MessageHandler, filters, ContextTypes, ConversationHandler
+)
+from database import Database
+from ai_helper import get_ai_response
+
+logging.basicConfig(
+    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
+    level=logging.INFO
+)
+
+TOKEN = os.getenv("BOT_TOKEN", "YOUR_BOT_TOKEN_HERE")
+
+db = Database()
+
+# Conversation states
+(BIRTHDAY_NAME, BIRTHDAY_DATE,
+ EVENT_TITLE, EVENT_DATE, EVENT_DESC,
+ EXPENSE_DESC, EXPENSE_AMOUNT,
+ TASK_DESC, TASK_ASSIGN,
+ POLL_QUESTION, POLL_OPTIONS,
+ MEMORY_WAIT) = range(12)
+
+
+# ─── /start ───────────────────────────────────────────────────────────────────
+async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    kb = [
+        [InlineKeyboardButton("🎂 Дні народження", callback_data="menu_bd"),
+         InlineKeyboardButton("📅 Календар", callback_data="menu_cal")],
+        [InlineKeyboardButton("💰 Бюджет", callback_data="menu_budget"),
+         InlineKeyboardButton("📋 Задачі", callback_data="menu_tasks")],
+        [InlineKeyboardButton("🗳️ Голосування", callback_data="menu_poll"),
+         InlineKeyboardButton("📸 Спогади", callback_data="menu_mem")],
+        [InlineKeyboardButton("🤖 AI-помічник", callback_data="menu_ai")],
+    ]
+    await update.effective_message.reply_text(
+        "👨‍👩‍👧‍👦 *Сімейний бот* — вітає вас!\n\nОберіть розділ:",
+        reply_markup=InlineKeyboardMarkup(kb),
+        parse_mode="Markdown"
+    )
+
+
+async def main_menu(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    await start(update, ctx)
+
+
+# ─── BIRTHDAYS ─────────────────────────────────────────────────────────────────
+async def bd_menu(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    kb = [
+        [InlineKeyboardButton("➕ Додати", callback_data="bd_add"),
+         InlineKeyboardButton("📋 Список", callback_data="bd_list")],
+        [InlineKeyboardButton("🔜 Найближчі", callback_data="bd_soon")],
+        [InlineKeyboardButton("🔙 Меню", callback_data="main_menu")],
+    ]
+    await q.edit_message_text("🎂 *Дні народження*", reply_markup=InlineKeyboardMarkup(kb), parse_mode="Markdown")
+
+async def bd_add_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    await update.callback_query.answer()
+    await update.callback_query.edit_message_text("Введіть ім'я (напр. *Мама*):", parse_mode="Markdown")
+    return BIRTHDAY_NAME
+
+async def bd_name(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    ctx.user_data["bd_name"] = update.message.text
+    await update.message.reply_text("Введіть дату народження у форматі *ДД.ММ.РРРР*:", parse_mode="Markdown")
+    return BIRTHDAY_DATE
+
+async def bd_date(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    try:
+        dt = datetime.strptime(update.message.text.strip(), "%d.%m.%Y")
+        db.add_birthday(ctx.user_data["bd_name"], dt.strftime("%Y-%m-%d"))
+        await update.message.reply_text(f"✅ День народження *{ctx.user_data['bd_name']}* збережено!", parse_mode="Markdown")
+    except ValueError:
+        await update.message.reply_text("❌ Невірний формат. Спробуйте ще раз: /start")
+    return ConversationHandler.END
+
+async def bd_list(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    await update.callback_query.answer()
+    rows = db.get_birthdays()
+    if not rows:
+        text = "Список порожній. Додайте перший день народження!"
+    else:
+        lines = []
+        for name, date_str in rows:
+            dt = datetime.strptime(date_str, "%Y-%m-%d")
+            lines.append(f"🎂 *{name}* — {dt.strftime('%d.%m.%Y')}")
+        text = "\n".join(lines)
+    kb = [[InlineKeyboardButton("🔙 Назад", callback_data="menu_bd")]]
+    await update.callback_query.edit_message_text(text, reply_markup=InlineKeyboardMarkup(kb), parse_mode="Markdown")
+
+async def bd_soon(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    await update.callback_query.answer()
+    rows = db.get_upcoming_birthdays(30)
+    if not rows:
+        text = "Найближчі 30 днів — іменинників немає 🙂"
+    else:
+        lines = []
+        for name, date_str, days_left in rows:
+            dt = datetime.strptime(date_str, "%Y-%m-%d")
+            if days_left == 0:
+                tag = "🎉 СЬОГОДНІ!"
+            elif days_left == 1:
+                tag = "⏰ завтра"
+            else:
+                tag = f"за {days_left} дн."
+            lines.append(f"🎂 *{name}* — {dt.strftime('%d.%m')} ({tag})")
+        text = "🔜 *Найближчі дні народження:*\n\n" + "\n".join(lines)
+    kb = [[InlineKeyboardButton("🔙 Назад", callback_data="menu_bd")]]
+    await update.callback_query.edit_message_text(text, reply_markup=InlineKeyboardMarkup(kb), parse_mode="Markdown")
+
+
+# ─── CALENDAR ──────────────────────────────────────────────────────────────────
+async def cal_menu(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    kb = [
+        [InlineKeyboardButton("➕ Додати подію", callback_data="cal_add"),
+         InlineKeyboardButton("📋 Всі події", callback_data="cal_list")],
+        [InlineKeyboardButton("🔙 Меню", callback_data="main_menu")],
+    ]
+    await q.edit_message_text("📅 *Сімейний календар*", reply_markup=InlineKeyboardMarkup(kb), parse_mode="Markdown")
+
+async def cal_add_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    await update.callback_query.answer()
+    await update.callback_query.edit_message_text("Введіть назву події:")
+    return EVENT_TITLE
+
+async def cal_title(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    ctx.user_data["ev_title"] = update.message.text
+    await update.message.reply_text("Введіть дату події (*ДД.ММ.РРРР*) або дату і час (*ДД.ММ.РРРР ГГ:ХХ*):", parse_mode="Markdown")
+    return EVENT_DATE
+
+async def cal_date(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    text = update.message.text.strip()
+    for fmt in ("%d.%m.%Y %H:%M", "%d.%m.%Y"):
+        try:
+            dt = datetime.strptime(text, fmt)
+            ctx.user_data["ev_date"] = dt.strftime("%Y-%m-%d %H:%M")
+            await update.message.reply_text("Короткий опис (або надішліть `-` щоб пропустити):")
+            return EVENT_DESC
+        except ValueError:
+            continue
+    await update.message.reply_text("❌ Невірний формат. Введіть знову:")
+    return EVENT_DATE
+
+async def cal_desc(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    desc = update.message.text if update.message.text != "-" else ""
+    db.add_event(ctx.user_data["ev_title"], ctx.user_data["ev_date"], desc, update.effective_user.full_name)
+    await update.message.reply_text(f"✅ Подія *{ctx.user_data['ev_title']}* додана до календаря!", parse_mode="Markdown")
+    return ConversationHandler.END
+
+async def cal_list(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    await update.callback_query.answer()
+    rows = db.get_events()
+    if not rows:
+        text = "Подій поки немає."
+    else:
+        lines = []
+        for title, date_str, desc, author in rows:
+            dt = datetime.strptime(date_str, "%Y-%m-%d %H:%M")
+            line = f"📅 *{title}* — {dt.strftime('%d.%m.%Y %H:%M')}"
+            if desc:
+                line += f"\n   _{desc}_"
+            lines.append(line)
+        text = "📅 *Майбутні події:*\n\n" + "\n\n".join(lines)
+    kb = [[InlineKeyboardButton("🔙 Назад", callback_data="menu_cal")]]
+    await update.callback_query.edit_message_text(text, reply_markup=InlineKeyboardMarkup(kb), parse_mode="Markdown")
+
+
+# ─── BUDGET ────────────────────────────────────────────────────────────────────
+async def budget_menu(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    total = db.get_total_expenses()
+    kb = [
+        [InlineKeyboardButton("➕ Додати витрату", callback_data="exp_add"),
+         InlineKeyboardButton("📋 Останні", callback_data="exp_list")],
+        [InlineKeyboardButton("📊 Статистика", callback_data="exp_stats")],
+        [InlineKeyboardButton("🔙 Меню", callback_data="main_menu")],
+    ]
+    await q.edit_message_text(
+        f"💰 *Сімейний бюджет*\n\nВитрати цього місяця: *{total:.2f} грн*",
+        reply_markup=InlineKeyboardMarkup(kb), parse_mode="Markdown"
+    )
+
+async def exp_add_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    await update.callback_query.answer()
+    await update.callback_query.edit_message_text("Введіть опис витрати (напр. *Продукти*):", parse_mode="Markdown")
+    return EXPENSE_DESC
+
+async def exp_desc(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    ctx.user_data["exp_desc"] = update.message.text
+    await update.message.reply_text("Введіть суму (в гривнях):")
+    return EXPENSE_AMOUNT
+
+async def exp_amount(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    try:
+        amount = float(update.message.text.replace(",", "."))
+        db.add_expense(ctx.user_data["exp_desc"], amount, update.effective_user.full_name)
+        await update.message.reply_text(f"✅ Витрата *{ctx.user_data['exp_desc']}* — {amount:.2f} грн збережена!", parse_mode="Markdown")
+    except ValueError:
+        await update.message.reply_text("❌ Введіть число. Спробуйте /start")
+    return ConversationHandler.END
+
+async def exp_list(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    await update.callback_query.answer()
+    rows = db.get_recent_expenses(10)
+    if not rows:
+        text = "Витрат ще немає."
+    else:
+        lines = [f"• *{r[0]}* — {r[1]:.2f} грн ({r[2]}, {r[3][:10]})" for r in rows]
+        text = "💸 *Останні витрати:*\n\n" + "\n".join(lines)
+    kb = [[InlineKeyboardButton("🔙 Назад", callback_data="menu_budget")]]
+    await update.callback_query.edit_message_text(text, reply_markup=InlineKeyboardMarkup(kb), parse_mode="Markdown")
+
+async def exp_stats(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    await update.callback_query.answer()
+    stats = db.get_expense_stats()
+    if not stats:
+        text = "Статистики ще немає."
+    else:
+        lines = [f"👤 *{row[0]}*: {row[1]:.2f} грн" for row in stats]
+        text = "📊 *Витрати по членах сім'ї (цей місяць):*\n\n" + "\n".join(lines)
+    kb = [[InlineKeyboardButton("🔙 Назад", callback_data="menu_budget")]]
+    await update.callback_query.edit_message_text(text, reply_markup=InlineKeyboardMarkup(kb), parse_mode="Markdown")
+
+
+# ─── TASKS ─────────────────────────────────────────────────────────────────────
+async def tasks_menu(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    kb = [
+        [InlineKeyboardButton("➕ Нова задача", callback_data="task_add"),
+         InlineKeyboardButton("📋 Всі задачі", callback_data="task_list")],
+        [InlineKeyboardButton("✅ Мої задачі", callback_data="task_mine")],
+        [InlineKeyboardButton("🔙 Меню", callback_data="main_menu")],
+    ]
+    await q.edit_message_text("📋 *Список задач*", reply_markup=InlineKeyboardMarkup(kb), parse_mode="Markdown")
+
+async def task_add_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    await update.callback_query.answer()
+    await update.callback_query.edit_message_text("Введіть опис задачі:")
+    return TASK_DESC
+
+async def task_desc(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    ctx.user_data["task_desc"] = update.message.text
+    await update.message.reply_text("Кому призначити? (введіть ім'я або `-` для всіх):")
+    return TASK_ASSIGN
+
+async def task_assign(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    assignee = update.message.text if update.message.text != "-" else "Всі"
+    db.add_task(ctx.user_data["task_desc"], assignee, update.effective_user.full_name)
+    await update.message.reply_text(f"✅ Задачу додано для *{assignee}*!", parse_mode="Markdown")
+    return ConversationHandler.END
+
+async def task_list(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    await update.callback_query.answer()
+    rows = db.get_tasks()
+    if not rows:
+        text = "Задач немає 🎉"
+    else:
+        lines = []
+        for tid, desc, assignee, done, author in rows:
+            status = "✅" if done else "⬜"
+            lines.append(f"{status} *{desc}* → {assignee}")
+        text = "📋 *Всі задачі:*\n\n" + "\n".join(lines)
+    kb = [[InlineKeyboardButton("🔙 Назад", callback_data="menu_tasks")]]
+    await update.callback_query.edit_message_text(text, reply_markup=InlineKeyboardMarkup(kb), parse_mode="Markdown")
+
+async def task_mine(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    await update.callback_query.answer()
+    name = update.effective_user.full_name
+    rows = db.get_tasks_for(name)
+    if not rows:
+        text = f"У тебе немає активних задач, {name}! 🎉"
+    else:
+        lines = []
+        for tid, desc, done in rows:
+            status = "✅" if done else "⬜"
+            btn_text = "Готово!" if not done else "Відновити"
+            lines.append(f"{status} [{tid}] *{desc}*")
+        text = f"📋 *Твої задачі, {name}:*\n\n" + "\n".join(lines) + "\n\nВведи `/done ID` щоб позначити виконаною."
+    kb = [[InlineKeyboardButton("🔙 Назад", callback_data="menu_tasks")]]
+    await update.callback_query.edit_message_text(text, reply_markup=InlineKeyboardMarkup(kb), parse_mode="Markdown")
+
+async def task_done(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    args = ctx.args
+    if not args or not args[0].isdigit():
+        await update.message.reply_text("Використання: /done <ID задачі>")
+        return
+    db.complete_task(int(args[0]))
+    await update.message.reply_text(f"✅ Задачу #{args[0]} виконано!")
+
+
+# ─── POLLS ─────────────────────────────────────────────────────────────────────
+async def poll_menu(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    kb = [
+        [InlineKeyboardButton("➕ Нове голосування", callback_data="poll_add"),
+         InlineKeyboardButton("📊 Активні", callback_data="poll_list")],
+        [InlineKeyboardButton("🔙 Меню", callback_data="main_menu")],
+    ]
+    await q.edit_message_text("🗳️ *Голосування*", reply_markup=InlineKeyboardMarkup(kb), parse_mode="Markdown")
+
+async def poll_add_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    await update.callback_query.answer()
+    await update.callback_query.edit_message_text("Введіть запитання для голосування:")
+    return POLL_QUESTION
+
+async def poll_question(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    ctx.user_data["poll_q"] = update.message.text
+    await update.message.reply_text("Введіть варіанти відповідей через кому (напр. *Карпати, Одеса, Вдома*):", parse_mode="Markdown")
+    return POLL_OPTIONS
+
+async def poll_options_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    options = [o.strip() for o in update.message.text.split(",") if o.strip()]
+    if len(options) < 2:
+        await update.message.reply_text("Потрібно мінімум 2 варіанти. Спробуйте ще:")
+        return POLL_OPTIONS
+    poll_id = db.add_poll(ctx.user_data["poll_q"], options, update.effective_user.full_name)
+    # Build inline keyboard for voting
+    kb = [[InlineKeyboardButton(f"  {opt}", callback_data=f"vote_{poll_id}_{i}")] for i, opt in enumerate(options)]
+    kb.append([InlineKeyboardButton("📊 Результати", callback_data=f"poll_res_{poll_id}")])
+    await update.message.reply_text(
+        f"🗳️ *{ctx.user_data['poll_q']}*\n\nОберіть варіант:",
+        reply_markup=InlineKeyboardMarkup(kb), parse_mode="Markdown"
+    )
+    return ConversationHandler.END
+
+async def vote_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    parts = q.data.split("_")
+    poll_id, opt_idx = int(parts[1]), int(parts[2])
+    user_name = q.from_user.full_name
+    db.vote(poll_id, opt_idx, user_name)
+    await q.answer("✅ Ваш голос враховано!", show_alert=True)
+
+async def poll_results(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    poll_id = int(q.data.split("_")[2])
+    question, results = db.get_poll_results(poll_id)
+    if not results:
+        text = "Ще ніхто не голосував."
+    else:
+        total = sum(r[1] for r in results)
+        lines = []
+        for opt, count in results:
+            pct = int(count / total * 100) if total else 0
+            bar = "█" * (pct // 10) + "░" * (10 - pct // 10)
+            lines.append(f"*{opt}*\n{bar} {count} голос. ({pct}%)")
+        text = f"📊 *{question}*\n\n" + "\n\n".join(lines)
+    kb = [[InlineKeyboardButton("🔙 Меню", callback_data="main_menu")]]
+    await q.edit_message_text(text, reply_markup=InlineKeyboardMarkup(kb), parse_mode="Markdown")
+
+async def poll_list(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    await update.callback_query.answer()
+    polls = db.get_active_polls()
+    if not polls:
+        text = "Активних голосувань немає."
+        kb = [[InlineKeyboardButton("🔙 Назад", callback_data="menu_poll")]]
+        await update.callback_query.edit_message_text(text, reply_markup=InlineKeyboardMarkup(kb))
+        return
+    kb = []
+    for pid, question in polls:
+        kb.append([InlineKeyboardButton(f"🗳️ {question}", callback_data=f"poll_res_{pid}")])
+    kb.append([InlineKeyboardButton("🔙 Назад", callback_data="menu_poll")])
+    await update.callback_query.edit_message_text("Активні голосування:", reply_markup=InlineKeyboardMarkup(kb))
+
+
+# ─── MEMORIES ──────────────────────────────────────────────────────────────────
+async def mem_menu(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    kb = [
+        [InlineKeyboardButton("➕ Додати спогад", callback_data="mem_add"),
+         InlineKeyboardButton("🎲 Випадковий", callback_data="mem_random")],
+        [InlineKeyboardButton("📋 Всі спогади", callback_data="mem_list")],
+        [InlineKeyboardButton("🔙 Меню", callback_data="main_menu")],
+    ]
+    await q.edit_message_text("📸 *Сімейні спогади*\n\nНадішліть фото або текст зі своєю історією!", reply_markup=InlineKeyboardMarkup(kb), parse_mode="Markdown")
+
+async def mem_add_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    await update.callback_query.answer()
+    ctx.user_data["adding_memory"] = True
+    await update.callback_query.edit_message_text("📸 Надішліть фото з підписом або просто текст — це стане сімейним спогадом!")
+    return MEMORY_WAIT
+
+async def mem_receive(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user.full_name
+    caption = ""
+    photo_id = None
+    if update.message.photo:
+        photo_id = update.message.photo[-1].file_id
+        caption = update.message.caption or ""
+    elif update.message.text:
+        caption = update.message.text
+    db.add_memory(caption, photo_id, user)
+    await update.message.reply_text(f"📸 Спогад збережено! Дякуємо, *{user}* ❤️", parse_mode="Markdown")
+    return ConversationHandler.END
+
+async def mem_random(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    await update.callback_query.answer()
+    mem = db.get_random_memory()
+    if not mem:
+        await update.callback_query.edit_message_text("Спогадів ще немає. Додайте перший!")
+        return
+    mid, text, photo_id, author, created = mem
+    caption = f"📸 *Спогад від {author}*\n_{created[:10]}_"
+    if text:
+        caption += f"\n\n{text}"
+    if photo_id:
+        await update.effective_chat.send_photo(photo_id, caption=caption, parse_mode="Markdown")
+    else:
+        kb = [[InlineKeyboardButton("🔙 Назад", callback_data="menu_mem")]]
+        await update.callback_query.edit_message_text(caption, reply_markup=InlineKeyboardMarkup(kb), parse_mode="Markdown")
+
+async def mem_list(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    await update.callback_query.answer()
+    mems = db.get_all_memories()
+    if not mems:
+        text = "Спогадів ще немає."
+    else:
+        lines = [f"📸 *{m[3]}* ({m[4][:10]}): {m[1][:50] if m[1] else '[фото]'}" for m in mems]
+        text = "📸 *Всі спогади:*\n\n" + "\n".join(lines)
+    kb = [[InlineKeyboardButton("🔙 Назад", callback_data="menu_mem")]]
+    await update.callback_query.edit_message_text(text, reply_markup=InlineKeyboardMarkup(kb), parse_mode="Markdown")
+
+
+# ─── AI ASSISTANT ──────────────────────────────────────────────────────────────
+async def ai_menu(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    kb = [[InlineKeyboardButton("🔙 Меню", callback_data="main_menu")]]
+    await q.edit_message_text(
+        "🤖 *AI-помічник*\n\nПросто напишіть будь-яке питання у чат — я відповім!\n\nНаприклад:\n• Що приготувати на вечерю?\n• Порада для сімейного відпочинку\n• Як вирішити конфлікт?",
+        reply_markup=InlineKeyboardMarkup(kb), parse_mode="Markdown"
+    )
+
+async def handle_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """Handle free-text messages as AI queries"""
+    if ctx.user_data.get("adding_memory"):
+        return
+    msg = update.message.text
+    if msg.startswith("/"):
+        return
+    thinking = await update.message.reply_text("🤖 Думаю...")
+    response = await get_ai_response(msg)
+    await thinking.edit_text(f"🤖 {response}")
+
+
+# ─── BIRTHDAY REMINDER JOB ─────────────────────────────────────────────────────
+async def birthday_check(ctx: ContextTypes.DEFAULT_TYPE):
+    chat_id = ctx.job.chat_id
+    upcoming = db.get_upcoming_birthdays(3)
+    for name, date_str, days_left in upcoming:
+        dt = datetime.strptime(date_str, "%Y-%m-%d")
+        if days_left == 0:
+            msg = f"🎂🎉 Сьогодні день народження у *{name}*! Вітаємо!"
+        elif days_left == 1:
+            msg = f"⏰ Завтра день народження у *{name}*! Не забудьте привітати!"
+        elif days_left == 3:
+            msg = f"📅 Через 3 дні день народження у *{name}* ({dt.strftime('%d.%m')})!"
+        else:
+            continue
+        await ctx.bot.send_message(chat_id, msg, parse_mode="Markdown")
+
+
+# ─── CALLBACK ROUTER ───────────────────────────────────────────────────────────
+async def callback_router(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    data = update.callback_query.data
+    routes = {
+        "main_menu": main_menu,
+        "menu_bd": bd_menu,
+        "bd_list": bd_list,
+        "bd_soon": bd_soon,
+        "menu_cal": cal_menu,
+        "cal_list": cal_list,
+        "menu_budget": budget_menu,
+        "exp_list": exp_list,
+        "exp_stats": exp_stats,
+        "menu_tasks": tasks_menu,
+        "task_list": task_list,
+        "task_mine": task_mine,
+        "menu_poll": poll_menu,
+        "poll_list": poll_list,
+        "menu_mem": mem_menu,
+        "mem_random": mem_random,
+        "mem_list": mem_list,
+        "menu_ai": ai_menu,
+    }
+    if data in routes:
+        await routes[data](update, ctx)
+    elif data.startswith("vote_"):
+        await vote_handler(update, ctx)
+    elif data.startswith("poll_res_"):
+        await poll_results(update, ctx)
+
+
+# ─── SETUP BIRTHDAY REMINDERS ──────────────────────────────────────────────────
+async def setup_reminders(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    chat_id = update.effective_chat.id
+    ctx.job_queue.run_daily(
+        birthday_check,
+        time=datetime.strptime("09:00", "%H:%M").time(),
+        chat_id=chat_id,
+        name=f"bd_{chat_id}"
+    )
+    await update.message.reply_text("✅ Щоденні нагадування о 9:00 налаштовано!")
+
+
+# ─── MAIN ──────────────────────────────────────────────────────────────────────
+def main():
+    app = Application.builder().token(TOKEN).build()
+
+    # Conversation handlers
+    bd_conv = ConversationHandler(
+        entry_points=[CallbackQueryHandler(bd_add_start, pattern="^bd_add$")],
+        states={BIRTHDAY_NAME: [MessageHandler(filters.TEXT & ~filters.COMMAND, bd_name)],
+                BIRTHDAY_DATE: [MessageHandler(filters.TEXT & ~filters.COMMAND, bd_date)]},
+        fallbacks=[CommandHandler("start", start)]
+    )
+    cal_conv = ConversationHandler(
+        entry_points=[CallbackQueryHandler(cal_add_start, pattern="^cal_add$")],
+        states={EVENT_TITLE: [MessageHandler(filters.TEXT & ~filters.COMMAND, cal_title)],
+                EVENT_DATE: [MessageHandler(filters.TEXT & ~filters.COMMAND, cal_date)],
+                EVENT_DESC: [MessageHandler(filters.TEXT & ~filters.COMMAND, cal_desc)]},
+        fallbacks=[CommandHandler("start", start)]
+    )
+    exp_conv = ConversationHandler(
+        entry_points=[CallbackQueryHandler(exp_add_start, pattern="^exp_add$")],
+        states={EXPENSE_DESC: [MessageHandler(filters.TEXT & ~filters.COMMAND, exp_desc)],
+                EXPENSE_AMOUNT: [MessageHandler(filters.TEXT & ~filters.COMMAND, exp_amount)]},
+        fallbacks=[CommandHandler("start", start)]
+    )
+    task_conv = ConversationHandler(
+        entry_points=[CallbackQueryHandler(task_add_start, pattern="^task_add$")],
+        states={TASK_DESC: [MessageHandler(filters.TEXT & ~filters.COMMAND, task_desc)],
+                TASK_ASSIGN: [MessageHandler(filters.TEXT & ~filters.COMMAND, task_assign)]},
+        fallbacks=[CommandHandler("start", start)]
+    )
+    poll_conv = ConversationHandler(
+        entry_points=[CallbackQueryHandler(poll_add_start, pattern="^poll_add$")],
+        states={POLL_QUESTION: [MessageHandler(filters.TEXT & ~filters.COMMAND, poll_question)],
+                POLL_OPTIONS: [MessageHandler(filters.TEXT & ~filters.COMMAND, poll_options_handler)]},
+        fallbacks=[CommandHandler("start", start)]
+    )
+    mem_conv = ConversationHandler(
+        entry_points=[CallbackQueryHandler(mem_add_start, pattern="^mem_add$")],
+        states={MEMORY_WAIT: [MessageHandler(filters.PHOTO | (filters.TEXT & ~filters.COMMAND), mem_receive)]},
+        fallbacks=[CommandHandler("start", start)]
+    )
+
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("done", task_done))
+    app.add_handler(CommandHandler("reminders", setup_reminders))
+    app.add_handler(bd_conv)
+    app.add_handler(cal_conv)
+    app.add_handler(exp_conv)
+    app.add_handler(task_conv)
+    app.add_handler(poll_conv)
+    app.add_handler(mem_conv)
+    app.add_handler(CallbackQueryHandler(callback_router))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
+
+    print("🤖 Сімейний бот запущено!")
+    app.run_polling()
+
+if __name__ == "__main__":
+    main()
